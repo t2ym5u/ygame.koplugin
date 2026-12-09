@@ -21,6 +21,7 @@ local VerticalSpan    = require("ui/widget/verticalspan")
 local _               = require("i18n")
 local T               = require("ffi/util").template
 
+local BoardZoom   = require("board_zoom")
 local MenuHelper  = require("menu_helper")
 local ScreenBase  = require("screen_base")
 
@@ -92,6 +93,10 @@ function YScreen:buildLayout()
             { text = self:_diffLabel(),            callback = function() self:openDifficultyMenu() end },
             { text = self:_playersLabel(),         callback = function() self:openPlayersMenu() end },
         }
+        -- Only on the human's turn against the AI, right after "New game".
+        if self:canSuggest() then
+            table.insert(items, 2, { text = _("Suggest a move"), callback = function() self:onSuggest() end })
+        end
         if self.plugin:getSetting("players", 1) == 1 then
             items[#items + 1] = { text = self:_playAsLabel(), callback = function() self:openPlayAsMenu() end }
         end
@@ -112,12 +117,26 @@ function YScreen:buildLayout()
     }
 
     local budget_w, budget_h = self:getBoardBudget(title_bar, controls)
-    self.board_widget = YBoardWidget:new{
-        board        = self.board,
-        max_width    = budget_w,
-        max_height   = budget_h - Size.padding.large,
-        onCellAction = function(r, c) self:onCellAction(r, c) end,
-    }
+    local function makeWidget(scale)
+        return YBoardWidget:new{
+            board        = self.board,
+            suggestion   = self.suggestion,
+            max_width    = math.floor(budget_w * scale),
+            max_height   = math.floor((budget_h - Size.padding.large) * scale),
+            onCellAction = function(r, c) self:onCellAction(r, c) end,
+        }
+    end
+    self.board_widget = makeWidget(1)
+    -- Size 13 has hexagons under 7 mm wide.
+    BoardZoom.attach(self, self.board_widget, {
+        cell   = 2 * self.board_widget.hw,
+        build  = makeWidget,
+        share  = { "suggestion" },
+        locate = function(big, r, c)
+            local cx, cy = big:center(r, c)
+            return cx - big.hw, cy - big.s, 2 * big.hw, 2 * big.s
+        end,
+    })
     local board_frame = FrameContainer:new{
         padding    = 0,
         margin     = 0,
@@ -169,6 +188,7 @@ function YScreen:onCellAction(r, c)
     if self.board.status ~= "playing" or self:_isAITurn() or self.ai_pending then return end
     local result = self.board:play(r, c)
     if result == "occupied" or result == "invalid" or result == "over" then return end
+    self:clearSuggestion()
     self:_afterMove(result)
 end
 
@@ -176,6 +196,8 @@ end
 function YScreen:onUndo()
     if self.board.status ~= "playing" or self.ai_pending then return end
     if not self.board:undo() then return end
+    self:cancelScheduled()  -- a suggestion still being worked out was for the undone position
+    self:clearSuggestion()
     if self.plugin:getSetting("players", 1) == 1 then
         while self:_isAITurn() and self.board:undo() do end
     end
@@ -205,11 +227,58 @@ function YScreen:triggerAI()
 end
 
 -- ---------------------------------------------------------------------------
+-- Suggest a move (1-player mode, on the human's turn)
+--
+-- The engine searches for the human's side at the Hard level, so a
+-- suggestion never takes longer than the AI's own Hard move (its CPU-time
+-- cap). Deferred like the AI's move; the board widget marks the cell without
+-- playing it, and the next move, undo or new game clears it.
+-- ---------------------------------------------------------------------------
+
+function YScreen:canSuggest()
+    return self.plugin:getSetting("players", 1) == 1
+        and self.board.status == "playing"
+        and not self:_isAITurn()
+        and not self.ai_pending
+end
+
+-- Drops the mark and any suggestion still being worked out.
+function YScreen:clearSuggestion()
+    self._suggest_seq = (self._suggest_seq or 0) + 1
+    self.suggestion = nil
+    if self.board_widget then self.board_widget.suggestion = nil end
+end
+
+function YScreen:onSuggest()
+    if not self:canSuggest() then return end
+    self:clearSuggestion()
+    local seq = self._suggest_seq
+    self:updateStatus(_("Thinking…"))
+    self:schedule(0.05, function()
+        if seq == self._suggest_seq then self:showSuggestion() end
+    end)
+end
+
+function YScreen:findSuggestion()
+    return { cell = YAI.chooseMove(self.board, "hard") }
+end
+
+function YScreen:showSuggestion()
+    local move = self:canSuggest() and self:findSuggestion()
+    if move then
+        self.suggestion = move
+        self.board_widget.suggestion = move
+    end
+    self:updateStatus()
+end
+
+-- ---------------------------------------------------------------------------
 -- New game / settings
 -- ---------------------------------------------------------------------------
 
 function YScreen:onNewGame()
     self:cancelScheduled()  -- an AI move still pending belongs to the old game
+    self:clearSuggestion()
     self.ai_pending = false
     self.board = YBoard:new{ n = self.plugin:getSetting("size", YBoard.DEFAULT_N) }
     self.plugin:saveState(self:serializeState())
@@ -310,6 +379,8 @@ function YScreen:_playAsLabel()
 end
 
 function YScreen:updateStatus(msg)
+    -- Any move clears the suggestion first, so this lasts until the next one.
+    if not msg and self.suggestion then msg = _("Suggested move highlighted") end
     local status
     local board = self.board
     if msg then

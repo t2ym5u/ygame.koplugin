@@ -18,4 +18,7 @@ return {
     ["Y"]       = { fr = "Y", es = "Y", de = "Y" },
     ["%1 rows"] = { fr = "%1 rangées", es = "%1 filas", de = "%1 Reihen" },
     ["Y — join the three sides of the triangle with one group of stones, against the AI or a friend."] = { fr = "Y — reliez les trois côtés du triangle avec un seul groupe de pierres, contre l'IA ou un ami.", es = "Y — une los tres lados del triángulo con un solo grupo de piedras, contra la IA o un amigo.", de = "Y — verbinde die drei Seiten des Dreiecks mit einer einzigen Steingruppe, gegen die KI oder einen Freund." },
+    ["Suggest a move"] = { fr = "Suggérer un coup", es = "Sugerir una jugada", de = "Zug vorschlagen" },
+    ["Thinking…"] = { fr = "Réflexion…", es = "Pensando…", de = "Denke nach…" },
+    ["Suggested move highlighted"] = { fr = "Coup suggéré en surbrillance", es = "Jugada sugerida resaltada", de = "Vorgeschlagener Zug hervorgehoben" },
 }
