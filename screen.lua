@@ -54,6 +54,11 @@ Jouer en premier est un avantage : contre l'ordinateur, vous pouvez choisir les 
 
 local YScreen = ScreenBase:extend{}
 
+-- Closing the game drops the AI's search tree (ai.lua, releaseTree).
+function YScreen:onCloseWidget()
+    if YAI.releaseTree then YAI.releaseTree() end
+end
+
 -- ---------------------------------------------------------------------------
 -- Lifecycle
 -- ---------------------------------------------------------------------------
@@ -174,7 +179,7 @@ end
 -- ---------------------------------------------------------------------------
 
 function YScreen:_afterMove(result)
-    self.board_widget:refresh()
+    self.board_widget:refresh(self)
     self.plugin:saveState(self:serializeState())
     self:updateStatus()
     if result == "won" then
@@ -201,7 +206,7 @@ function YScreen:onUndo()
     if self.plugin:getSetting("players", 1) == 1 then
         while self:_isAITurn() and self.board:undo() do end
     end
-    self.board_widget:refresh()
+    self.board_widget:refresh(self)
     self.plugin:saveState(self:serializeState())
     self:updateStatus()
     -- Undoing the AI's opening leaves it to move again.
@@ -222,7 +227,10 @@ function YScreen:triggerAI()
         -- A new game may have replaced the board meanwhile.
         if board ~= self.board or not self:_isAITurn() then return end
         local diff = self.plugin:getSetting("difficulty", "medium")
-        self:_afterMove(board:playIndex(YAI.chooseMove(board, diff)))
+        local result = board:playIndex(YAI.chooseMove(board, diff))
+        -- A zoomed board shows the AI's stone, wherever it is.
+        self:revealOnZoom(board:lastCell())
+        self:_afterMove(result)
     end)
 end
 
@@ -263,11 +271,24 @@ function YScreen:findSuggestion()
     return { cell = YAI.chooseMove(self.board, "hard") }
 end
 
+-- Moves a zoomed board's view (common/board_zoom.lua) onto cell i. Cell i
+-- is row r's c-th, rows holding 1, 2, ... n cells (board.lua's index);
+-- locate places a cell by (r, c).
+function YScreen:revealOnZoom(i)
+    local zoom = rawget(self, "board_zoom")
+    if not (zoom and i) then return end
+    local r = 1
+    while r * (r + 1) / 2 < i do r = r + 1 end
+    zoom:reveal(r, i - r * (r - 1) / 2)
+end
+
 function YScreen:showSuggestion()
     local move = self:canSuggest() and self:findSuggestion()
     if move then
         self.suggestion = move
         self.board_widget.suggestion = move
+        -- A zoomed board moves its view onto the suggested cell.
+        self:revealOnZoom(move.cell)
     end
     self:updateStatus()
 end

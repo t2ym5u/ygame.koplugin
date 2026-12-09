@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.1] - 2026-12-09
+
+### Changed
+- Picks up game-common 1.25.0: board zoom with clue bands on every side,
+  board refreshes through the screen.
+- Zoomed in, the view moves onto the AI's stone and onto a suggested move when
+  they are out of view, as in Go.
+- A stronger computer at Medium and Hard, in the same time: its search is now
+  Hex's (each position keeps arrays of its legal moves, Hex's RAVE weighting
+  and prior, a faster winner test), about 3.5 times as many playouts a second,
+  and Hard keeps its search tree from one move to the next (capped at about
+  8 MB). Against the old engine at Kobo speed, from random openings: Hard won
+  171-39 on 11 rows and 95-17 on 13, Medium 130-80. Easy keeps its old
+  strength (221-199). `test_ai_engine_spec.lua` checks the winner test and the
+  tree reuse.
+- Thick grid lines from the shared Display setting (title-bar menu →
+  Display) now reach the cell outlines and the board's thick edge. Thin grid
+  lines draw exactly as before.
+
+### Fixed
+- Closing the game frees the search tree Hard keeps between its moves
+  (several MB on a large board), instead of keeping it until the next game.
+- A move, undo or the computer's move now repaints the board through the
+  screen. It marked only the board widget dirty, which KOReader does not
+  repaint (it showed only because the status line repainted the whole screen);
+  `test_refresh_spec.lua` checks it.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added

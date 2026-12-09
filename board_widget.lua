@@ -91,8 +91,10 @@ function YBoardWidget:paintTo(bb, x, y)
     self.paint_rect = Geom:new{ x = x, y = y, w = self.dimen.w, h = self.dimen.h }
     bb:paintRect(x, y, self.dimen.w, self.dimen.h, C_BG)
     local board, n, s = self.board, self.board.n, self.s
-    local lw = math.max(1, math.floor(s * 0.05))
-    local thick = math.max(3, math.floor(s * 0.16))
+    -- Display setting: thick grid lines (game_display.lua, loaded by the screen).
+    local lineWidth = require("game_display").lineWidth
+    local lw = lineWidth(math.max(1, math.floor(s * 0.05)))
+    local thick = lineWidth(math.max(3, math.floor(s * 0.16)))
     for r = 1, n do
         for c = 1, r do
             local cx, cy = self:center(r, c)

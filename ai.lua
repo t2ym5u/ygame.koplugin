@@ -10,6 +10,12 @@
 -- playout as a sample for playing there first, so each playout says
 -- something about dozens of moves.
 --
+-- The search itself is hex's (ported 2026-12-09, measured stronger at
+-- equal time): each node keeps dense arrays over its legal moves instead of
+-- tables indexed by cell, RAVE is weighted by hex's schedule with a prior,
+-- and Hard keeps the subtree of the moves actually played for its next
+-- search.
+--
 -- Before searching, a move that wins at once is played, and a cell where
 -- the opponent would win at once is blocked.
 --
@@ -22,63 +28,148 @@ local _dir = debug.getinfo(1, "S").source:sub(2):match("(.*[/\\])") or "./"
 local Board = (package.loaded[_dir .. "board"]) or dofile(_dir .. "board.lua")
 
 local EMPTY, BLACK = 0, 1
+local INF = math.huge
 local random, sqrt, log, clock = math.random, math.sqrt, math.log, os.clock
 
 local YAI = {}
 
+--   explore  overrides EXPLORE below. Easy's wider exploration keeps it
+--            as weak as before the port (measured 2026-12-09: 221-199
+--            against the old Easy on 11 rows; with hex's 0.05 the same 60
+--            playouts lost 83-127).
+--   reuse    keep the search tree between moves: the subtree under the
+--            moves played since (ours, then the opponent's reply) still
+--            holds its playouts, so the next search starts with them. Hard
+--            only.
 YAI.LEVELS = {
-    easy   = { playouts = 60,    max_time = 1.0 },
+    easy   = { playouts = 60,    max_time = 1.0, explore = 0.4 },
     medium = { playouts = 2500,  max_time = 2.0 },
-    hard   = { playouts = 10000, max_time = 2.3 },
+    hard   = { playouts = 10000, max_time = 2.3, reuse = true },
 }
 YAI.time_scale = 1
 
-local RAVE_K  = 300     -- playouts after which a move's own stats outweigh RAVE
-local EXPLORE = 0.25
--- A move gets a node of its own only once it has been tried EXPAND times:
--- the tree then holds about playouts / EXPAND nodes instead of one per
--- playout, each with its RAVE tables (memory matters on a 256 MB reader).
-local EXPAND  = 4
+-- hex's tuning: RAVE weighs as much as a move's own stats at RAVE_K
+-- visits; a move gets a node of its own once tried EXPAND_AT times (the
+-- tree then holds a fraction of the playouts as nodes: memory matters on a
+-- 256 MB reader).
+local RAVE_K    = 600
+local EXPLORE   = 0.05
+local EXPAND_AT = 3
+-- The tree stops growing once its nodes hold MAX_ENTRIES moves in all
+-- (five numbers each): about 8 MB of Lua heap. Without it, Hard's 10 000
+-- playouts on 13 rows built a 14 MB tree, kept between moves.
+local MAX_ENTRIES = 150000
+-- The clock is read every CHECK_EVERY playouts: about 0.03 s of a Kobo's
+-- time on 13 rows.
+local CHECK_EVERY = 64
 
--- Fills `cells` (a copy) at random from `to_move`; returns the winner.
--- `order` receives the cells filled, in order.
-local function playout(cells, g, to_move, empties, order)
-    local m = #empties
-    local p = to_move
+local ok_tnew, tnew = pcall(require, "table.new")
+if not ok_tnew then tnew = function() return {} end end
+
+-- Per size: the geometry plus scratch arrays for the win test.
+local tables_cache = {}
+local function getTables(n)
+    local t = tables_cache[n]
+    if t then return t end
+    local g = Board.geometry(n)
+    t = { g = g, count = g.count, nbrs = g.nbrs, sides = g.sides, stamp = {}, stamp_n = 0,
+          stack = {}, left = {}, union = {} }
+    for i = 1, g.count do t.stamp[i] = 0 end
+    -- union[mask * 8 + side + 1]: the side bits (1, 2, 4) of a group once
+    -- it reaches a cell, without bit operations.
+    for mask = 0, 7 do
+        for sd = 0, 7 do
+            local u = 0
+            for b = 0, 2 do
+                local v = 2 ^ b
+                if math.floor(mask / v) % 2 == 1 or math.floor(sd / v) % 2 == 1 then u = u + v end
+            end
+            t.union[mask * 8 + sd + 1] = u
+        end
+    end
+    -- Every winning group touches the left side: the search starts there.
+    for r = 1, n do t.left[#t.left + 1] = Board.index(r, 1) end
+    tables_cache[n] = t
+    return t
+end
+
+-- Does Black own a group touching the three sides? On a full board "not
+-- Black" means White.
+local function blackWins(cells, t)
+    local stamp, stack, nbrs, sides, left, union = t.stamp, t.stack, t.nbrs, t.sides, t.left, t.union
+    t.stamp_n = t.stamp_n + 1
+    local s = t.stamp_n
+    for a = 1, #left do
+        local i0 = left[a]
+        if cells[i0] == BLACK and stamp[i0] ~= s then
+            stamp[i0] = s
+            stack[1] = i0
+            local top, mask = 1, 0
+            while top > 0 do
+                local i = stack[top]
+                top = top - 1
+                mask = union[mask * 8 + sides[i] + 1]
+                if mask == 7 then return true end
+                local nb = nbrs[i]
+                for k = 1, #nb do
+                    local j = nb[k]
+                    if cells[j] == BLACK and stamp[j] ~= s then
+                        stamp[j] = s
+                        top = top + 1
+                        stack[top] = j
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+YAI._blackWins = function(cells, n) return blackWins(cells, getTables(n)) end
+
+-- Fills empt[1..m] in random order from `to_move`; returns the winner.
+local function playout(cells, t, empt, m, to_move)
     for k = m, 1, -1 do
         local j = random(k)
-        empties[k], empties[j] = empties[j], empties[k]
-        local c = empties[k]
-        cells[c] = p
-        order[#order + 1] = c
-        p = 3 - p
+        local c = empt[j]
+        empt[j] = empt[k]
+        empt[k] = c
+        cells[c] = to_move
+        to_move = 3 - to_move
     end
-    if Board.winningGroup(cells, g, BLACK) then return BLACK end
-    return 2
+    return blackWins(cells, t) and BLACK or 2
 end
 
-local function newNode(to_move)
-    return { to_move = to_move, n = 0, N = {}, W = {}, AN = {}, AW = {}, children = {} }
-end
-
--- The move to try from `node` in position `cells`, or nil when it is full.
-local function select(node, cells, count)
-    local best, best_v
-    local logn = log(node.n + 1)
-    for c = 1, count do
-        if cells[c] == EMPTY then
-            local n, an = node.N[c] or 0, node.AN[c] or 0
-            local v
-            if n == 0 and an == 0 then
-                v = 1.0 + random() * 1e-3
-            else
-                local q  = n > 0 and ((node.W[c] or 0) / n) or 0
-                local aq = an > 0 and ((node.AW[c] or 0) / an) or q
-                local beta = sqrt(RAVE_K / (3 * n + RAVE_K))
-                v = (1 - beta) * q + beta * aq + EXPLORE * sqrt(logn / (n + 1))
-            end
-            if not best_v or v > best_v then best, best_v = c, v end
+local function newNode(cells, count, to_move)
+    local m = 0
+    for i = 1, count do
+        if cells[i] == EMPTY then m = m + 1 end
+    end
+    local moves = tnew(m, 0)
+    local N, W, AN, AW = tnew(m, 0), tnew(m, 0), tnew(m, 0), tnew(m, 0)
+    m = 0
+    for i = 1, count do
+        if cells[i] == EMPTY then
+            m = m + 1
+            moves[m], N[m], W[m], AN[m], AW[m] = i, 0, 0, 0, 0
         end
+    end
+    return { moves = moves, N = N, W = W, AN = AN, AW = AW, kids = {},
+             total = 0, to_move = to_move }
+end
+
+-- hex's selection: real and RAVE values both start from a 0.5 prior, and
+-- RAVE's weight fades as the move's own visits grow.
+local function selectMove(node, rave_k, explore)
+    local N, W, AN, AW = node.N, node.W, node.AN, node.AW
+    local logt = log(node.total + 1)
+    local best, best_v = 1, -INF
+    for k = 1, #node.moves do
+        local nk, an = N[k], AN[k]
+        local q  = (W[k] + 0.5) / (nk + 1)
+        local qa = (AW[k] + 0.5) / (an + 1)
+        local beta = an / (an + nk + an * nk / rave_k + 1)
+        local v = (1 - beta) * q + beta * qa + explore * sqrt(logt / (nk + 1))
+        if v > best_v then best, best_v = k, v end
     end
     return best
 end
@@ -97,73 +188,139 @@ local function winningCell(cells, g, player)
 end
 YAI.winningCell = winningCell
 
+-- The tree of the last search with reuse on, and the position at its root.
+local last_tree = nil
+-- For the specs only.
+YAI._lastTree = function() return last_tree end
+
+-- The node of the last tree for the position cells0 (to_move to play), or
+-- nil. Only stones added since are allowed: an undo or a new game changes
+-- or empties a cell, and the old tree no longer applies.
+local function reusableNode(cells0, count, to_move)
+    local lt = last_tree
+    if not lt or lt.count ~= count then return nil end
+    local added, left = {}, 0
+    for i = 1, count do
+        local was, now = lt.cells[i], cells0[i]
+        if was ~= now then
+            if was ~= EMPTY then return nil end
+            added[i] = now
+            left = left + 1
+        end
+    end
+    -- Walk down one stone at a time, each one the move of the node's side
+    -- to play; every step needs a subtree the last search already built.
+    local node = lt.root
+    while left > 0 do
+        local nxt = nil
+        for k = 1, #node.moves do
+            local c = node.moves[k]
+            if added[c] == node.to_move then
+                nxt = node.kids[k]
+                added[c], left = nil, left - 1
+                break
+            end
+        end
+        if not nxt then return nil end
+        node = nxt
+    end
+    if node.to_move ~= to_move then return nil end
+    return node
+end
+
+-- The moves held by the nodes of the tree under `node`.
+local function treeEntries(node)
+    local total = #node.moves
+    for _, kid in pairs(node.kids) do total = total + treeEntries(kid) end
+    return total
+end
+
 -- MCTS from (cells0, to_move). Returns the chosen cell and the playouts run.
 function YAI.mcts(cells0, n, to_move, cfg)
-    local g = Board.geometry(n)
-    local count = g.count
-    local root = newNode(to_move)
+    local t = getTables(n)
+    local count = t.count
+    local budget   = cfg.playouts or 2000
     local deadline = clock() + (cfg.max_time or 2) * YAI.time_scale
+    local rave_k   = cfg.rave_k or RAVE_K
+    local explore  = cfg.explore or EXPLORE
+
+    local root = cfg.reuse and reusableNode(cells0, count, to_move) or nil
+    local entries = root and treeEntries(root) or 0
+    root = root or newNode(cells0, count, to_move)
+    local max_entries = cfg.max_entries or MAX_ENTRIES
+    local expand_at = cfg.expand_at or EXPAND_AT
+    if cfg.reuse then
+        local snap = {}
+        for i = 1, count do snap[i] = cells0[i] end
+        last_tree = { count = count, cells = snap, root = root }
+    else
+        last_tree = nil
+    end
+    if #root.moves == 0 then return nil, 0 end
+    if #root.moves == 1 then return root.moves[1], 0 end
+
+    local cells, empt = {}, {}
+    local path_nodes, path_k = {}, {}
     local iter = 0
-    local cells, path, order, empties = {}, {}, {}, {}
-    while iter < (cfg.playouts or 2000) do
-        if iter % 64 == 0 and iter > 0 and clock() > deadline then break end
+    while iter < budget do
         iter = iter + 1
+        if iter % CHECK_EVERY == 0 and clock() > deadline then break end
+
         for i = 1, count do cells[i] = cells0[i] end
-        local node = root
-        local depth = 0
-        for i = #order, 1, -1 do order[i] = nil end
-        -- Selection / expansion: walk down while the children exist.
-        local next_to_move = node.to_move
+        -- Descend.
+        local node, depth = root, 0
+        local mover = to_move
         while true do
-            local m = select(node, cells, count)
-            if not m then break end
-            cells[m] = node.to_move
+            local k = selectMove(node, rave_k, explore)
             depth = depth + 1
-            path[depth] = node
-            order[#order + 1] = m
-            next_to_move = 3 - node.to_move
-            local child = node.children[m]
-            if not child then
-                if (node.N[m] or 0) + 1 >= EXPAND then
-                    node.children[m] = newNode(next_to_move)
+            path_nodes[depth], path_k[depth] = node, k
+            cells[node.moves[k]] = mover
+            mover = 3 - mover
+            local kid = node.kids[k]
+            if not kid then
+                if node.N[k] + 1 >= expand_at and #node.moves > 1
+                   and entries < max_entries then
+                    kid = newNode(cells, count, mover)
+                    node.kids[k] = kid
+                    entries = entries + #kid.moves
                 end
                 break
             end
-            node = child
+            if #kid.moves == 0 then break end
+            node = kid
         end
-        for i = #path, depth + 1, -1 do path[i] = nil end
-        local k = 0
+        -- Play out.
+        local m = 0
         for i = 1, count do
-            if cells[i] == EMPTY then k = k + 1; empties[k] = i end
+            if cells[i] == EMPTY then m = m + 1; empt[m] = i end
         end
-        for i = #empties, k + 1, -1 do empties[i] = nil end
-        local winner = playout(cells, g, next_to_move, empties, order)
-        -- Back-up: the move taken at each node, and RAVE for every later
-        -- cell the same player ended up owning.
+        local winner = playout(cells, t, empt, m, mover)
+        -- Back up real and all-moves-as-first statistics: every move of the
+        -- node that its side ended up owning.
         for d = 1, depth do
-            local nd = path[d]
-            local p = nd.to_move
-            local mv = order[d]
-            nd.n = nd.n + 1
-            nd.N[mv] = (nd.N[mv] or 0) + 1
-            if winner == p then nd.W[mv] = (nd.W[mv] or 0) + 1 end
-            local win = winner == p and 1 or 0
-            for j = d, #order do
-                local c = order[j]
-                if cells[c] == p then
-                    nd.AN[c] = (nd.AN[c] or 0) + 1
-                    nd.AW[c] = (nd.AW[c] or 0) + win
+            local nd, k = path_nodes[d], path_k[d]
+            local me = nd.to_move
+            local win = (winner == me) and 1 or 0
+            nd.total = nd.total + 1
+            nd.N[k] = nd.N[k] + 1
+            nd.W[k] = nd.W[k] + win
+            local moves, AN, AW = nd.moves, nd.AN, nd.AW
+            for j = 1, #moves do
+                if cells[moves[j]] == me then
+                    AN[j] = AN[j] + 1
+                    AW[j] = AW[j] + win
                 end
             end
         end
     end
-    -- Most visited move; RAVE breaks ties.
-    local best, best_n, best_a = nil, -1, -1
-    for c = 1, count do
-        if cells0[c] == EMPTY then
-            local nn = root.N[c] or 0
-            local a = (root.AN[c] or 0) > 0 and (root.AW[c] or 0) / root.AN[c] or 0
-            if nn > best_n or (nn == best_n and a > best_a) then best, best_n, best_a = c, nn, a end
+
+    -- Most visited move; RAVE value breaks ties (it matters on tiny budgets).
+    local best, bn, bq = nil, -1, -1
+    for k = 1, #root.moves do
+        local nk = root.N[k]
+        local qa = (root.AW[k] + 0.5) / (root.AN[k] + 1)
+        if nk > bn or (nk == bn and qa > bq) then
+            best, bn, bq = root.moves[k], nk, qa
         end
     end
     return best, iter
@@ -184,6 +341,13 @@ function YAI.chooseMove(board, level)
         return Board.index(r, math.floor((r + 1) / 2))
     end
     return (YAI.mcts(board.cells, board.n, me, cfg))
+end
+
+-- The tree kept between Hard's moves (several MB on a large board) is only
+-- worth keeping while the game is open: the screen drops it when it closes,
+-- or it would stay in memory, the module staying loaded, until the next game.
+function YAI.releaseTree()
+    last_tree = nil
 end
 
 return YAI
